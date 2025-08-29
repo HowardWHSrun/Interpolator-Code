@@ -15,6 +15,11 @@ import argparse
 
 # -------------------------- Styling / speed tweaks -------------------------- #
 def set_plot_style():
+    """Matplotlib defaults tuned for sharp, lightweight figures.
+    - Increases DPI for crisp exports
+    - Enables path simplification and chunking to speed up rendering
+    - Uses tight bbox and padding to avoid clipping labels
+    """
     mpl.rcParams.update({
         "figure.dpi": 150,
         "savefig.dpi": 220,
@@ -38,19 +43,32 @@ def set_plot_style():
     })
 
 def safe_savefig(fig, path, dpi=220, pad=0.34):
+    """Save a figure without cutting off labels or titles.
+    Draws once to finalize layout, then saves with a tight bounding box and
+    a white background so figures look clean on all viewers.
+    """
     fig.canvas.draw()
     fig.savefig(path, dpi=dpi, bbox_inches='tight', pad_inches=pad, facecolor='white')
 
 # =============================== MAIN CLASS ================================= #
 class TrainTrajectoryInterpolator:
-    """
-    Lens-shaped feasible envelope between GPS points with accel/speed limits.
-    Time for each full trip is rebased to start at 0 s. Supports brief reverse motion.
-    Builds one inbound and one outbound full-trip overview.
+    """Build smooth velocity/distance profiles between GPS points.
+
+    Key ideas used:
+    - Per-segment nonlinear model (minimum jerk, exact distance):
+      Locally connects two GPS points and guarantees the integrated distance
+      matches the next point exactly.
+    - Trip-wide local minimum-jerk: One smooth profile over the whole trip
+      that balances jerk-minimization with tight distance/speed agreement.
+
+    Behavior:
+    - Initializes output folders
+    - Loads CSV data and converts speeds (m/s → ft/s for integration)
+    - Generates per-segment and trip-wide plots and CSV exports
     """
 
-    def __init__(self, csv_file='4_k_line_data_with_trip_id.csv', output_dir='trajectory_analysis_output', station_csv='sfmta_k_line_stop_locations.csv'):
-        # Siemens S200 constraints (interpret input speeds as m/s)
+    def __init__(self, csv_file='4_k_line_data_with_trip_id.csv', output_dir='trajectory_analysis_output', station_csv='sfmta_k_line_stop_locations.csv', enable_global_minjerk: bool = False):
+        # Vehicle constraints (Siemens S200). Input speeds in m/s.
         self.MAX_ACCEL_MS2 = 1.3   # m/s^2 (accelerating)
         self.MAX_DECEL_MS2 = 2.2   # m/s^2 (braking)
         self.MAX_SPEED_MPH = 60.0  # for reporting/limits (≈ 26.8224 m/s)
@@ -72,7 +90,7 @@ class TrainTrajectoryInterpolator:
 
         # Dirs + data
         self.output_dir = Path(output_dir)
-        # Clean and recreate outputs to avoid stale clutter
+        # Clean and recreate outputs to avoid stale clutter (safe try/except)
         try:
             if self.output_dir.exists():
                 import shutil
@@ -81,10 +99,12 @@ class TrainTrajectoryInterpolator:
             pass
         self._setup_dirs()
         self.stations = self._load_stations(station_csv)
+        self.enable_global_minjerk = bool(enable_global_minjerk)
         self._load(csv_file)
 
     # ------------------------------ Setup / Load ----------------------------- #
     def _setup_dirs(self):
+        """Create output subfolders (overview, segments, data, reports)."""
         self.output_dir.mkdir(exist_ok=True)
         self.dirs = {
             'overview': self.output_dir / 'overview',
@@ -96,6 +116,13 @@ class TrainTrajectoryInterpolator:
             d.mkdir(exist_ok=True)
 
     def _load(self, csv_file):
+        """Load CSV, sort by time, compute relative time and convert speed.
+
+        Required columns: timestamp, dist_from_start, speed (m/s)
+        - timestamp → pandas datetime
+        - time_seconds → seconds since start of dataset
+        - speed_fps → feet per second (used for integration)
+        """
         df = pd.read_csv(csv_file)
         need = {'timestamp','dist_from_start','speed'}
         miss = need - set(df.columns)
@@ -410,14 +437,22 @@ class TrainTrajectoryInterpolator:
             'likely_position': x_like
         }
 
+    def calculate_nonlinear_lens_segment(self, t1, t2, d1, d2, v1_fps, v2_fps, num_points=120):
+        """Compatibility wrapper for the lens-shaped nonlinear method found in Interpolator1.
+        Delegates to calculate_feasible_bounds and returns the same dict schema.
+        """
+        return self.calculate_feasible_bounds(t1, t2, d1, d2, v1_fps, v2_fps, num_points=num_points)
+
     def calculate_linear_velocity_segment(self, t1, t2, d1, d2, v1_fps, v2_fps, num_points=120):
-        """No-bounds mode (robust + sign-aware):
-        - Likely velocity is the straight line between endpoint magnitudes
-        - A smooth bump (scaled by 'a') is added; we solve for 'a' so the
-          integrated distance HITS the endpoint exactly (handles inbound, too)
-        - Distance is the integral of the **signed** velocity (sgn by d2-d1)
-        - Bands collapse to the likely curve
-        Returns the same dict shape as calculate_feasible_bounds.
+        """Per-segment nonlinear min-jerk profile that hits the endpoint distance exactly.
+
+        Intuition:
+        - Start with a straight-line speed between endpoint magnitudes.
+        - Add a smooth "bump" shaped like 6u(1-u) and solve for its height so the
+          signed integral (distance) lands exactly at the next GPS distance.
+        - Keep the sign from (d2-d1) so inbound segments integrate correctly.
+
+        Returns a single-band profile (min=max=likely) for simple plotting.
         """
         T = t2 - t1
         if T <= 0:
@@ -535,17 +570,524 @@ class TrainTrajectoryInterpolator:
             'likely_position': x_like
         }
 
+    def calculate_local_minjerk_segment(self, t1: float, t2: float, d1_ft: float, d2_ft: float,
+                                        v1_fps: float, v2_fps: float,
+                                        data: pd.DataFrame, tcol: str = 't_rel',
+                                        distance_tol_frac: float = 0.05, num_points: int = 120):
+        """Per-segment local minimum-jerk (5% distance tolerance) using measurement points inside [t1,t2].
+        Returns segment dict consistent with other segment calculators.
+        """
+        try:
+            from scipy.optimize import minimize as _minimize
+        except Exception:
+            return None
+        T = t2 - t1
+        if not (np.isfinite(T) and T > 0):
+            return None
+        # Select in-segment measurements; fallback to endpoints only
+        seg = data[(data[tcol] >= t1) & (data[tcol] <= t2)].copy()
+        if seg.empty or len(seg) < 2:
+            mt = np.array([t1, t2], dtype=float)
+            mx_m = np.array([d1_ft, d2_ft], dtype=float) * 0.3048
+            mv_ms = np.array([v1_fps, v2_fps], dtype=float) / self.MPS_TO_FPS
+        else:
+            mt = seg[tcol].to_numpy(dtype=float)
+            mx_m = (seg['dist_from_start'] * 0.3048).to_numpy(dtype=float)
+            mv_ms = seg['speed'].to_numpy(dtype=float)
+        # Grid
+        t = np.linspace(t1, t2, int(max(10, num_points))).astype(float)
+        dt = float(T) / max(1, len(t) - 1)
+        # Direction
+        sgn = 1.0 if d2_ft >= d1_ft else -1.0
+        # Initial guess from measured speeds
+        vmax_ms = self.MAX_SPEED_MPH * self.MPH_TO_MPS
+        v0 = np.interp(t, mt, mv_ms, left=mv_ms[0], right=mv_ms[-1])
+        v0 = np.clip(v0, 0.0, vmax_ms)
+        # Tolerances
+        speed_tol = 0.5
+        # Integrator
+        x0_m = float(d1_ft) * 0.3048
+        def integrate(v):
+            v = np.asarray(v)
+            x = np.empty_like(v)
+            x[0] = x0_m
+            for i in range(1, len(v)):
+                x[i] = x[i-1] + sgn * 0.5 * (v[i-1] + v[i]) * dt
+            return x
+        # Objective: jerk + per-interval distance penalties + speed soft fit + accel caps
+        def obj(v):
+            v = np.clip(v, 0.0, vmax_ms)
+            if len(v) < 4:
+                jcost = 0.0
+            else:
+                j = (v[3:] - 3*v[2:-1] + 3*v[1:-2] - v[:-3])
+                jcost = float(np.sum(j*j))
+            v_at = np.interp(mt, t, v)
+            verr = np.maximum(0.0, np.abs(v_at - mv_ms) - speed_tol)
+            vcost = float(np.sum(verr*verr) * 6.0)
+            x = integrate(v)
+            x_at = np.interp(mt, t, x)
+            pcost = 0.0
+            for k in range(len(mt)-1):
+                dx_pred = x_at[k+1] - x_at[k]
+                dx_meas = mx_m[k+1] - mx_m[k]
+                tol_k = float(distance_tol_frac) * abs(dx_meas)
+                e = max(0.0, abs(dx_pred - dx_meas) - tol_k)
+                pcost += e * e
+            dvdt = np.gradient(v) / dt
+            ap = np.maximum(0.0, dvdt - self.MAX_ACCEL_MS2)
+            an = np.maximum(0.0, -dvdt - self.MAX_DECEL_MS2)
+            acost = float(np.sum(ap*ap + an*an) * 1.8)
+            # Mild endpoint speed soft match
+            try:
+                ep = 1.0*((max(0.0, abs(v[0]-mv_ms[0]) - speed_tol))**2 + (max(0.0, abs(v[-1]-mv_ms[-1]) - speed_tol))**2)
+            except Exception:
+                ep = 0.0
+            return jcost + vcost + pcost + acost + ep
+        res = _minimize(obj, v0, method='L-BFGS-B', bounds=[(0.0, vmax_ms)]*len(v0), options={'maxiter': 60, 'ftol': 1e-6})
+        v_opt = v0 if not (res and res.success and np.all(np.isfinite(res.x))) else np.clip(res.x, 0.0, vmax_ms)
+        # Nudge to exact endpoint distance
+        x_opt = integrate(v_opt)
+        err_m = float(d2_ft - d1_ft) * 0.3048 - (x_opt[-1] - x_opt[0])
+        v_opt = v_opt + sgn * (err_m / max(1e-6, T))
+        x_opt = integrate(v_opt)
+        # Build segment dict
+        v_ms_signed = v_opt.copy()  # already magnitude; signed needed for mph magnitude
+        v_mph_mag = np.abs(v_ms_signed) * self.MPS_TO_MPH
+        x_ft = x_opt / 0.3048
+        return {
+            'time': t,
+            'min_speed': v_mph_mag,
+            'max_speed': v_mph_mag,
+            'likely_speed': v_mph_mag,
+            'signed_velocity_ms': v_ms_signed,
+            'min_position': x_ft,
+            'max_position': x_ft,
+            'likely_position': x_ft,
+        }
+
+    def calculate_local_minjerk_trip(self, trip_df: pd.DataFrame, tcol: str = 't_rel', station_distances_ft=None, distance_tol_frac: float = 0.05):
+        """Trip-wide minimum-jerk velocity with soft agreement to data and accel caps.
+
+        What it optimizes:
+        - Jerk (smoothness) via a simple third-difference penalty
+        - Speed agreement to measured values within a small tolerance (~0.5 m/s)
+        - Distance agreement within ±(distance_tol_frac) of trip span (we use 2%)
+        - Acceleration/deceleration caps
+        - Mild station dwell preference (slower near station distances)
+
+        Returns a uniform time grid (tg), position in meters (x_m), and velocity in m/s (v_ms).
+        """
+        try:
+            from scipy.optimize import minimize as _minimize
+        except Exception:
+            return None
+        if trip_df.empty:
+            return None
+        # Measurement arrays
+        mt = trip_df[tcol].to_numpy(dtype=float)
+        mx_m = (trip_df['dist_from_start'] * 0.3048).to_numpy(dtype=float)
+        mv_ms = trip_df['speed'].to_numpy(dtype=float)
+        ok = np.isfinite(mt) & np.isfinite(mx_m) & np.isfinite(mv_ms)
+        mt, mx_m, mv_ms = mt[ok], mx_m[ok], mv_ms[ok]
+        if len(mt) < 2:
+            return None
+        t0, t1 = float(mt.min()), float(mt.max())
+        if not (np.isfinite(t0) and np.isfinite(t1)) or t1 <= t0:
+            return None
+        duration = t1 - t0
+        # Finer uniform grid for smoother derivatives (~1s step, up to 1600 pts)
+        step = max(1.0, duration/800.0)
+        N = int(min(1600, max(300, round(duration/step))))
+        tg = np.linspace(t0, t1, N).astype(float)
+        dt = float(duration) / max(1, N - 1)
+        # Direction sign from distances
+        sgn = 1.0 if (mx_m[-1] >= mx_m[0]) else -1.0
+        # Initial guess: interp speeds
+        vmax_ms = self.MAX_SPEED_MPH * self.MPH_TO_MPS
+        v0 = np.interp(tg, mt, mv_ms, left=mv_ms[0], right=mv_ms[-1])
+        v0 = np.clip(v0, 0.0, vmax_ms)
+        # Station distances in meters
+        station_m = []
+        try:
+            if station_distances_ft:
+                station_m = [float(d) * 0.3048 for d in station_distances_ft if d is not None and np.isfinite(d)]
+        except Exception:
+            station_m = []
+        # Distance tolerance: ±fraction of trip span
+        span_m = max(1e-6, abs(mx_m[-1] - mx_m[0]))
+        dist_tol = float(distance_tol_frac) * span_m
+        speed_tol = 0.5  # m/s
+        a_ms2 = self.MAX_ACCEL_MS2
+        b_ms2 = self.MAX_DECEL_MS2
+        # Times where measured speed indicates a true stop — enforce v≈0 there
+        zero_lock_eps = 0.15  # m/s
+        zero_lock_w   = 300.0
+        mt_zero = mt[mv_ms <= zero_lock_eps]
+        # Integrate helper
+        def integrate(v):
+            v = np.asarray(v)
+            x = np.empty_like(v)
+            x[0] = mx_m[0]
+            for i in range(1, len(v)):
+                x[i] = x[i-1] + sgn * 0.5 * (v[i-1] + v[i]) * dt
+            return x
+        # Objective: stronger jerk smoothing + soft/robust measurement penalties + gentle accel shaping + accel caps + dwell near stations
+        def obj(v):
+            v = np.clip(v, 0.0, vmax_ms)
+            jcost = 0.0
+            scost = 0.0
+            if len(v) >= 4:
+                j = (v[3:] - 3*v[2:-1] + 3*v[1:-2] - v[:-3]) / (dt**3)
+                jerk_w = 10.0
+                jcost = jerk_w * float(np.sum(j*j))
+            if len(v) >= 5:
+                s = (v[4:] - 4*v[3:-1] + 6*v[2:-2] - 4*v[1:-3] + v[:-4]) / (dt**4)
+                snap_w = 0.6
+                scost = snap_w * float(np.sum(s*s))
+            v_at = np.interp(mt, tg, v)
+            # Robust (Huber) penalty around zero with tolerance = speed_tol
+            rv = np.abs(v_at - mv_ms)
+            rv = np.maximum(rv - speed_tol, 0.0)
+            delta_v = 1.0
+            huber_v = np.where(rv <= delta_v, 0.5*rv*rv, delta_v*(rv - 0.5*delta_v))
+            vcost = float(np.sum(huber_v) * 6.0)
+            # Harder zero locks at measured stops
+            zero_cost = 0.0
+            if len(mt_zero):
+                v_at0 = np.interp(mt_zero, tg, v)
+                zero_cost = zero_lock_w * float(np.sum(v_at0 * v_at0))
+            x = integrate(v)
+            x_at = np.interp(mt, tg, x)
+            rx = np.abs(x_at - mx_m)
+            rx = np.maximum(rx - dist_tol, 0.0)
+            delta_x = 2.0  # meters (tighter robustness)
+            huber_x = np.where(rx <= delta_x, 0.5*rx*rx, delta_x*(rx - 0.5*delta_x))
+            xcost = float(np.sum(huber_x) * 1.0)
+            dvdt = np.gradient(v) / dt
+            # Gentle quadratic penalty on acceleration magnitude to avoid bang-bang
+            acc_l2 = 0.15 * float(np.sum(dvdt*dvdt))
+            # Endpoint acceleration softness to avoid sharp exit/entry
+            end_acc = 0.4 * float(dvdt[0]**2 + dvdt[-1]**2)
+            ap = np.maximum(0.0, dvdt - a_ms2)
+            an = np.maximum(0.0, -dvdt - b_ms2)
+            acost = float(np.sum(ap*ap + an*an) * 1.8) + acc_l2 + end_acc
+            dwell_cost = 0.0
+            if station_m:
+                w = 18.0
+                for dm in station_m:
+                    idx = np.where(np.abs(x - dm) <= w)[0]
+                    if idx.size:
+                        dwell_cost += float(np.sum(v[idx] * v[idx]))
+                dwell_cost *= 0.5
+            # Mild endpoint speed match
+            try:
+                ep = 1.2*((max(0.0, abs(v[0]-mv_ms[0]) - speed_tol))**2 + (max(0.0, abs(v[-1]-mv_ms[-1]) - speed_tol))**2)
+            except Exception:
+                ep = 0.0
+            return jcost + scost + vcost + xcost + zero_cost + acost + dwell_cost + ep
+        # Allow more iterations and a tighter tolerance for smoother convergence
+        # Multi-start: run twice with a smoothed initial guess to avoid local wiggles
+        import numpy as _np
+        def smooth(v, k=7):
+            if len(v) < k:
+                return v
+            w = _np.ones(k)/k
+            return _np.convolve(v, w, mode='same')
+        v0b = _np.clip(smooth(v0, k=11), 0.0, vmax_ms)
+        res1 = _minimize(obj, v0,  method='L-BFGS-B', bounds=[(0.0, vmax_ms)]*len(v0), options={'maxiter': 120, 'ftol': 1e-8})
+        res2 = _minimize(obj, v0b, method='L-BFGS-B', bounds=[(0.0, vmax_ms)]*len(v0b), options={'maxiter': 120, 'ftol': 1e-8})
+        cand = []
+        if res1 and res1.success and _np.all(_np.isfinite(res1.x)):
+            cand.append((res1.fun, res1.x))
+        if res2 and res2.success and _np.all(_np.isfinite(res2.x)):
+            cand.append((res2.fun, res2.x))
+        if cand:
+            v_opt = _np.clip(min(cand, key=lambda t: t[0])[1], 0.0, vmax_ms)
+        else:
+            v_opt = v0
+        # Final area correction to match last distance
+        x_opt = integrate(v_opt)
+        err = (mx_m[-1] - x_opt[-1])
+        v_opt = v_opt + sgn * (err / max(1e-6, duration))
+        x_opt = integrate(v_opt)
+
+        # Post-smoothing to eliminate residual sharp corners while preserving constraints and distance
+        try:
+            import numpy as _np
+            try:
+                from scipy.signal import savgol_filter as _savgol
+                win = int(max(9, ((N // 50) * 2 + 1)))
+                if win >= N:
+                    win = max(9, (N // 3) | 1)
+                vs = _savgol(v_opt, window_length=win, polyorder=3, mode='interp')
+            except Exception:
+                k = max(7, (N // 60) | 1)
+                w = _np.ones(k) / k
+                vs = _np.convolve(v_opt, w, mode='same')
+            vs = _np.clip(vs, 0.0, vmax_ms)
+
+            # Enforce accel/decel caps with forward/backward slope capping
+            def slope_cap(v_arr):
+                v_arr = _np.asarray(v_arr, dtype=float).copy()
+                for i in range(1, len(v_arr)):
+                    v_arr[i] = min(v_arr[i], v_arr[i-1] + a_ms2 * dt)
+                for i in range(len(v_arr)-2, -1, -1):
+                    v_arr[i] = min(v_arr[i], v_arr[i+1] + b_ms2 * dt)
+                return _np.clip(v_arr, 0.0, vmax_ms)
+            vs = slope_cap(vs)
+
+            # Correct distance after smoothing and re-cap once
+            x_vs = integrate(vs)
+            err2 = (x_opt[-1] - x_vs[-1])
+            vs = slope_cap(vs + sgn * (err2 / max(1e-6, duration)))
+            v_opt = vs
+            x_opt = integrate(v_opt)
+        except Exception:
+            pass
+
+        return tg, x_opt, v_opt
+
+    def generate_overviews_top_trips(self, per_dir: int = 5):
+        """Generate ONLY the local minimum-jerk overview plots for the top-N trips per direction.
+        No individual segment plots are produced.
+        """
+        in_val, out_val = self._guess_direction_values()
+        directions = []
+        if in_val is not None: directions.append(('Inbound', in_val))
+        if out_val is not None: directions.append(('Outbound', out_val))
+        for label_prefix, dir_val in directions:
+            sub = self.df[self.df['direction'] == dir_val].copy()
+            if sub.empty: continue
+            spans = sub.groupby('trip_id')['dist_from_start'].agg(lambda s: s.max()-s.min()).sort_values(ascending=False)
+            top_ids = [str(x) for x in spans.index[:int(per_dir)]]
+            # Stations by direction if available
+            stations = []
+            try:
+                key = 'inbound' if label_prefix.lower().startswith('in') else 'outbound'
+                stations = self.stations.get(key, [])
+            except Exception:
+                stations = []
+            for tid in top_ids:
+                trip = sub[sub['trip_id'] == tid].sort_values('timestamp').reset_index(drop=True)
+                if len(trip) < 2: continue
+                t0 = trip['time_seconds'].min()
+                trip['t_rel'] = trip['time_seconds'] - t0
+                lmj = self.calculate_local_minjerk_trip(trip, tcol='t_rel', station_distances_ft=stations, distance_tol_frac=0.02)
+                if not lmj: continue
+                tg, x_m, v_ms = lmj
+                interps = self._build_interps_from_global_profile(trip, tg, x_m, v_ms, tcol='t_rel', points_per_segment=120)
+                self.plot_full_trip_overview_with_bands(
+                    trip, interps,
+                    title=f"{label_prefix} Full Trip Overview (Trip {tid}) — local minimum-jerk (2% dist tol)",
+                    filename=f"{label_prefix.lower()}_trip_{tid}_overview.png",
+                    tcol='t_rel', station_distances_ft=stations
+                )
+
+    def _build_interps_from_global_profile(self, trip_df: pd.DataFrame, tg: np.ndarray, x_m: np.ndarray, v_ms: np.ndarray, tcol: str = 't_rel', points_per_segment: int = 120):
+        """Convert global (tg, x_m, v_ms) arrays to per-segment interp dicts to reuse plotting/export pipeline."""
+        interps = []
+        t_arr = trip_df[tcol].to_numpy(dtype=float)
+        for i in range(len(trip_df) - 1):
+            t1 = float(t_arr[i]); t2 = float(t_arr[i+1])
+            if not (np.isfinite(t1) and np.isfinite(t2)) or t2 <= t1:
+                continue
+            tt = np.linspace(t1, t2, int(max(10, points_per_segment)))
+            x_seg_m = np.interp(tt, tg, x_m)
+            v_seg_ms = np.interp(tt, tg, v_ms)
+            x_seg_ft = x_seg_m / 0.3048
+            v_seg_mph_mag = np.abs(v_seg_ms) * self.MPS_TO_MPH
+            interps.append({
+                'time': tt,
+                'min_speed': v_seg_mph_mag,
+                'max_speed': v_seg_mph_mag,
+                'likely_speed': v_seg_mph_mag,
+                'signed_velocity_ms': v_seg_ms,
+                'min_position': x_seg_ft,
+                'max_position': x_seg_ft,
+                'likely_position': x_seg_ft,
+            })
+        return interps
+
+    def calculate_local_minjerk_trip_nonaccumulating(self, trip_df: pd.DataFrame, tcol: str = 't_rel', station_distances_ft=None, distance_tol_frac: float = 0.05):
+        """Local minimum-jerk variant that limits distance error per measurement interval (prevents accumulation).
+        Distance tolerance is ±distance_tol_frac of each interval's measured distance.
+        Returns (tg, x_m, v_ms) or None.
+        """
+        try:
+            from scipy.optimize import minimize as _minimize
+        except Exception:
+            return None
+        if trip_df.empty:
+            return None
+        mt = trip_df[tcol].to_numpy(dtype=float)
+        mx_m = (trip_df['dist_from_start'] * 0.3048).to_numpy(dtype=float)
+        mv_ms = trip_df['speed'].to_numpy(dtype=float)
+        ok = np.isfinite(mt) & np.isfinite(mx_m) & np.isfinite(mv_ms)
+        mt, mx_m, mv_ms = mt[ok], mx_m[ok], mv_ms[ok]
+        if len(mt) < 2:
+            return None
+        t0, t1 = float(mt.min()), float(mt.max())
+        if not (np.isfinite(t0) and np.isfinite(t1)) or t1 <= t0:
+            return None
+        duration = t1 - t0
+        step = max(1.5, duration/500.0)
+        N = int(min(900, max(240, round(duration/step))))
+        tg = np.linspace(t0, t1, N).astype(float)
+        dt = float(duration) / max(1, N - 1)
+        sgn = 1.0 if (mx_m[-1] >= mx_m[0]) else -1.0
+        vmax_ms = self.MAX_SPEED_MPH * self.MPH_TO_MPS
+        v0 = np.interp(tg, mt, mv_ms, left=mv_ms[0], right=mv_ms[-1])
+        v0 = np.clip(v0, 0.0, vmax_ms)
+        # Stations in meters
+        station_m = []
+        try:
+            if station_distances_ft:
+                station_m = [float(d) * 0.3048 for d in station_distances_ft if d is not None and np.isfinite(d)]
+        except Exception:
+            station_m = []
+        speed_tol = 0.5
+        a_ms2 = self.MAX_ACCEL_MS2
+        b_ms2 = self.MAX_DECEL_MS2
+        # Integrator
+        def integrate(v):
+            v = np.asarray(v)
+            x = np.empty_like(v)
+            x[0] = mx_m[0]
+            for i in range(1, len(v)):
+                x[i] = x[i-1] + sgn * 0.5 * (v[i-1] + v[i]) * dt
+            return x
+        # Objective with per-interval distance penalties
+        def obj(v):
+            v = np.clip(v, 0.0, vmax_ms)
+            if len(v) < 4:
+                jcost = 0.0
+            else:
+                j = (v[3:] - 3*v[2:-1] + 3*v[1:-2] - v[:-3])
+                jcost = float(np.sum(j*j))
+            v_at = np.interp(mt, tg, v)
+            verr = np.maximum(0.0, np.abs(v_at - mv_ms) - speed_tol)
+            vcost = float(np.sum(verr*verr) * 6.0)
+            x = integrate(v)
+            x_at = np.interp(mt, tg, x)
+            # per-interval penalties
+            pcost = 0.0
+            for k in range(len(mt) - 1):
+                dx_pred = x_at[k+1] - x_at[k]
+                dx_meas = mx_m[k+1] - mx_m[k]
+                tol_k = float(distance_tol_frac) * abs(dx_meas)
+                e = max(0.0, abs(dx_pred - dx_meas) - tol_k)
+                pcost += e * e
+            # accel limits
+            dvdt = np.gradient(v) / dt
+            ap = np.maximum(0.0, dvdt - a_ms2)
+            an = np.maximum(0.0, -dvdt - b_ms2)
+            acost = float(np.sum(ap*ap + an*an) * 1.8)
+            # dwell
+            dwell_cost = 0.0
+            if station_m:
+                w = 18.0
+                for dm in station_m:
+                    idx = np.where(np.abs(x - dm) <= w)[0]
+                    if idx.size:
+                        dwell_cost += float(np.sum(v[idx] * v[idx]))
+                dwell_cost *= 0.5
+            # endpoint speed soft match
+            try:
+                ep = 1.2*((max(0.0, abs(v[0]-mv_ms[0]) - speed_tol))**2 + (max(0.0, abs(v[-1]-mv_ms[-1]) - speed_tol))**2)
+            except Exception:
+                ep = 0.0
+            return jcost + vcost + pcost + acost + dwell_cost + ep
+        res = _minimize(obj, v0, method='L-BFGS-B', bounds=[(0.0, vmax_ms)]*len(v0), options={'maxiter': 70, 'ftol': 1e-6})
+        v_opt = v0 if not (res and res.success and np.all(np.isfinite(res.x))) else np.clip(res.x, 0.0, vmax_ms)
+        # Mild final area correction
+        x_opt = integrate(v_opt)
+        err = (mx_m[-1] - x_opt[-1])
+        v_opt = v_opt + sgn * (err / max(1e-6, duration))
+        x_opt = integrate(v_opt)
+        return tg, x_opt, v_opt
+
+    # (Optional alternates removed for speed: Kalman RTS, Monte Carlo, SLSQP)
+
     # ------------------------------ Plotting -------------------------------- #
     def plot_segment_detail(self, i, data, interp, tcol='t_rel', save=True, label_prefix=""):
-        # Also compute alternative (pure linear) model for side-by-side comparison
-        r1, r2 = data.iloc[i], data.iloc[i+1]
-        alt = self.calculate_pure_linear_segment(
-            r1[tcol], r2[tcol], r1['dist_from_start'], r2['dist_from_start'], r1['speed_fps'], r2['speed_fps'], num_points=120
-        )
+        """Save a side-by-side comparison for one segment.
 
+        Rows (consistent axes across rows):
+        - Row 1: Nonlinear minimum-jerk per-segment (exact distance)
+        - Row 2: Trip-wide local minimum-jerk (2% tolerance)
+        """
+        r1, r2 = data.iloc[i], data.iloc[i+1]
+        # 1) Nonlinear min-jerk (exact distance per segment) is provided as 'interp'
+        seg_linear_bump = interp
+        # 2) Trip-wide local minimum-jerk slice (lower tolerance)
+        seg_lmj_trip = None
+        lmj = self.calculate_local_minjerk_trip(data, tcol=tcol, station_distances_ft=None, distance_tol_frac=0.02)
+        if lmj:
+            tg, x_m, v_ms = lmj
+            import numpy as _np
+            tt = _np.linspace(r1[tcol], r2[tcol], 120)
+            x_seg_m = _np.interp(tt, tg, x_m)
+            v_seg_ms = _np.interp(tt, tg, v_ms)
+            seg_lmj_trip = {
+                'time': tt,
+                'min_speed': _np.abs(v_seg_ms) * self.MPS_TO_MPH,
+                'max_speed': _np.abs(v_seg_ms) * self.MPS_TO_MPH,
+                'likely_speed': _np.abs(v_seg_ms) * self.MPS_TO_MPH,
+                'signed_velocity_ms': v_seg_ms,
+                'min_position': x_seg_m / 0.3048,
+                'max_position': x_seg_m / 0.3048,
+                'likely_position': x_seg_m / 0.3048,
+            }
+
+        # Compute global axis limits across both methods for consistent comparisons
+        import numpy as _np
+        methods = [m for m in [seg_linear_bump, seg_lmj_trip] if m]
+        if methods:
+            t_min = float(min(m['time'][0] for m in methods))
+            t_max = float(max(m['time'][-1] for m in methods))
+        else:
+            t_min, t_max = float(r1[tcol]), float(r2[tcol])
+
+        # Distance (meters) limits across methods and GPS endpoints
+        dist_vals_m = []
+        for m in methods:
+            try:
+                dist_vals_m.extend((m['min_position'] * 0.3048).tolist())
+                dist_vals_m.extend((m['max_position'] * 0.3048).tolist())
+                dist_vals_m.extend((m['likely_position'] * 0.3048).tolist())
+            except Exception:
+                pass
+        dist_vals_m.extend([float(r1['dist_from_start']) * 0.3048, float(r2['dist_from_start']) * 0.3048])
+        if dist_vals_m:
+            ylo_d = float(_np.min(dist_vals_m))
+            yhi_d = float(_np.max(dist_vals_m))
+            dy = max(1.0, yhi_d - ylo_d)
+            dist_ylim = (ylo_d - 0.05 * dy, yhi_d + 0.05 * dy)
+        else:
+            dist_ylim = (0.0, 1.0)
+
+        # Velocity (m/s) limits across methods and GPS endpoints
+        vel_vals_ms = []
+        for m in methods:
+            try:
+                if 'signed_velocity_ms' in m:
+                    vel_vals_ms.extend(_np.abs(_np.asarray(m['signed_velocity_ms'], dtype=float)).tolist())
+                else:
+                    vel_vals_ms.extend((_np.asarray(m['min_speed'], dtype=float) * self.MPH_TO_MPS).tolist())
+                    vel_vals_ms.extend((_np.asarray(m['max_speed'], dtype=float) * self.MPH_TO_MPS).tolist())
+                    vel_vals_ms.extend((_np.asarray(m['likely_speed'], dtype=float) * self.MPH_TO_MPS).tolist())
+            except Exception:
+                pass
+        try:
+            vel_vals_ms.extend([float(r1['speed']), float(r2['speed'])])
+        except Exception:
+            pass
+        vmax = float(_np.max(vel_vals_ms)) if len(vel_vals_ms) else float(self.MAX_SPEED_MPH * self.MPH_TO_MPS)
+        vel_ylim = (0.0, max(0.5, min(max(vmax * 1.05, 1.0), self.MAX_SPEED_MPH * self.MPH_TO_MPS)))
+
+        # Layout: 2 rows x 2 cols (Distance vs Time | Velocity vs Time)
         fig, axes = plt.subplots(2, 2, figsize=(16, 10), constrained_layout=True)
-        ax1, ax2 = axes[0,0], axes[1,0]
-        ax1b, ax2b = axes[0,1], axes[1,1]
         fig.set_constrained_layout_pads(w_pad=0.08, h_pad=0.10, wspace=0.12, hspace=0.15)
         fig.suptitle(
             f"{label_prefix}Segment {i+1}\n"
@@ -553,83 +1095,46 @@ class TrainTrajectoryInterpolator:
             fontweight='bold'
         )
 
-        # Distance vs time (lens) — convert ft → m for display
-        min_pos_m = interp['min_position'] * 0.3048
-        max_pos_m = interp['max_position'] * 0.3048
-        like_pos_m = interp['likely_position'] * 0.3048
-        ax1.fill_between(interp['time'], min_pos_m, max_pos_m,
-                         alpha=0.28, color='lightgray', rasterized=True)
-        ax1.plot(interp['time'], min_pos_m,  lw=2, label='Min feasible')
-        ax1.plot(interp['time'], max_pos_m,  lw=2, label='Max feasible')
-        ax1.plot(interp['time'], like_pos_m,'k--', lw=2, alpha=0.85, label='Likely')
-        ax1.scatter([r1[tcol], r2[tcol]], [r1['dist_from_start']*0.3048, r2['dist_from_start']*0.3048],
-                    s=80, color='crimson', label='GPS', zorder=5, rasterized=True)
-        ax1.set_ylabel('Distance (m)')
-        ax1.set_title('Distance vs Time (nonlinear interpolation)')
-        ax1.legend(loc='upper left')
-        # X-axis tailored to segment; Distance Y-axis per segment (can change)
-        t0, t1 = float(interp['time'][0]), float(interp['time'][-1])
-        ax1.set_xlim(t0, t1)
-        ylo = min(min_pos_m.min(), r1['dist_from_start']*0.3048, r2['dist_from_start']*0.3048)
-        yhi = max(max_pos_m.max(), r1['dist_from_start']*0.3048, r2['dist_from_start']*0.3048)
-        dy = max(1.0, yhi - ylo)
-        ax1.set_ylim(ylo - 0.05*dy, yhi + 0.05*dy)
+        def plot_pair(ax_dist, ax_vel, seg, title_left: str, title_right: str):
+            if not seg:
+                # keep axes visible for consistent limits across rows
+                ax_dist.set_title(title_left)
+                ax_vel.set_title(title_right)
+                ax_dist.set_xlim(t_min, t_max); ax_vel.set_xlim(t_min, t_max)
+                ax_dist.set_ylim(dist_ylim[0], dist_ylim[1]); ax_vel.set_ylim(vel_ylim[0], vel_ylim[1])
+                return
+            # Distance vs time
+            min_pos_m = seg['min_position'] * 0.3048
+            max_pos_m = seg['max_position'] * 0.3048
+            like_pos_m = seg['likely_position'] * 0.3048
+            ax_dist.fill_between(seg['time'], min_pos_m, max_pos_m, alpha=0.22, color='lightgray', rasterized=True)
+            ax_dist.plot(seg['time'], like_pos_m, 'k-', lw=1.8, alpha=0.9, label='Likely')
+            ax_dist.scatter([r1[tcol], r2[tcol]], [r1['dist_from_start']*0.3048, r2['dist_from_start']*0.3048],
+                            s=60, color='crimson', label='GPS', zorder=5, rasterized=True)
+            ax_dist.set_ylabel('Distance (m)')
+            ax_dist.set_title(title_left)
+            ax_dist.set_xlim(t_min, t_max)
+            ax_dist.set_ylim(dist_ylim[0], dist_ylim[1])
+            ax_dist.legend(loc='upper left')
+            # Velocity vs time
+            if 'signed_velocity_ms' in seg:
+                like_ms = _np.abs(seg['signed_velocity_ms'])
+            else:
+                like_ms = seg['likely_speed'] * self.MPH_TO_MPS
+            ax_vel.plot(seg['time'], like_ms, 'k-', lw=1.8, alpha=0.9, label='Likely')
+            ax_vel.scatter([r1[tcol], r2[tcol]], [r1['speed'], r2['speed']], s=60, color='crimson', label='GPS', zorder=5, rasterized=True)
+            ax_vel.axhline(self.MAX_SPEED_MPH * self.MPH_TO_MPS, ls=':', lw=1, alpha=0.7, label='Max Velocity')
+            ax_vel.set_xlabel('Time (s)')
+            ax_vel.set_ylabel('Velocity (m/s)')
+            ax_vel.set_title(title_right)
+            ax_vel.set_xlim(t_min, t_max)
+            ax_vel.set_ylim(vel_ylim[0], vel_ylim[1])
+            ax_vel.legend(loc='upper right')
 
-        # Velocity vs time — plot magnitude (no negative), even if distance decreases
-        if 'signed_velocity_ms' in interp:
-            mag = np.abs(interp['signed_velocity_ms'])
-            min_ms = max_ms = like_ms = mag
-        else:
-            min_ms = interp['min_speed'] * self.MPH_TO_MPS
-            max_ms = interp['max_speed'] * self.MPH_TO_MPS
-            like_ms = interp['likely_speed'] * self.MPH_TO_MPS
-        ax2.fill_between(interp['time'], min_ms, max_ms,
-                         alpha=0.28, color='lightgray', rasterized=True)
-        ax2.plot(interp['time'], min_ms,  lw=2, label='Min feasible')
-        ax2.plot(interp['time'], max_ms,  lw=2, label='Max feasible')
-        ax2.plot(interp['time'], like_ms,'k--', lw=2, alpha=0.85, label='Likely')
-        # r1['speed'] and r2['speed'] are m/s already
-        ax2.scatter([r1[tcol], r2[tcol]], [r1['speed'], r2['speed']],
-                    s=80, color='crimson', label='GPS', zorder=5, rasterized=True)
-        ax2.axhline(self.MAX_SPEED_MPH * self.MPH_TO_MPS, ls=':', lw=1, alpha=0.7, label='Max Velocity')
-        ax2.set_xlabel('Time (s)')  # trip-relative (starts at 0)
-        ax2.set_ylabel('Velocity (m/s)')
-        ax2.set_title('Velocity vs Time (nonlinear)')
-        ax2.legend(loc='upper right')
-        ax2.set_xlim(t0, t1)
-        ax2.set_ylim(-0.5, self.MAX_SPEED_MPH * self.MPH_TO_MPS)
-
-        # Right column: alternative model (pure linear velocity integration)
-        if alt:
-            # Distance
-            min_pos_m_b = alt['min_position'] * 0.3048
-            max_pos_m_b = alt['max_position'] * 0.3048
-            like_pos_m_b = alt['likely_position'] * 0.3048
-            ax1b.fill_between(alt['time'], min_pos_m_b, max_pos_m_b, alpha=0.15, color='lightgray', rasterized=True)
-            ax1b.plot(alt['time'], min_pos_m_b, lw=1.2, label='Min (alt)')
-            ax1b.plot(alt['time'], max_pos_m_b, lw=1.2, label='Max (alt)')
-            ax1b.plot(alt['time'], like_pos_m_b, 'k--', lw=1.6, alpha=0.85, label='Likely (alt)')
-            ax1b.scatter([r1[tcol], r2[tcol]], [r1['dist_from_start']*0.3048, r2['dist_from_start']*0.3048], s=40, color='crimson', label='GPS', zorder=5, rasterized=True)
-            ax1b.set_ylabel('Distance (m)')
-            ax1b.set_title('Distance vs Time (linear interpolation)')
-            ax1b.set_xlim(t0, t1)
-            ylo_b = min(min_pos_m_b.min(), r1['dist_from_start']*0.3048, r2['dist_from_start']*0.3048)
-            yhi_b = max(max_pos_m_b.max(), r1['dist_from_start']*0.3048, r2['dist_from_start']*0.3048)
-            dy_b = max(1.0, yhi_b - ylo_b)
-            ax1b.set_ylim(ylo_b - 0.05*dy_b, yhi_b + 0.05*dy_b)
-
-            # Velocity magnitude (alt)
-            alt_mag = np.abs(alt.get('signed_velocity_ms', (alt['likely_speed'] * self.MPH_TO_MPS)))
-            ax2b.fill_between(alt['time'], alt_mag, alt_mag, alpha=0.15, color='lightgray', rasterized=True)
-            ax2b.plot(alt['time'], alt_mag, 'k--', lw=1.6, alpha=0.85, label='Likely (alt)')
-            # Show endpoint GPS dots clearly
-            ax2b.scatter([r1[tcol], r2[tcol]], [r1['speed'], r2['speed']], s=60, color='crimson', zorder=5, label='GPS')
-            ax2b.axhline(self.MAX_SPEED_MPH * self.MPH_TO_MPS, ls=':', lw=1, alpha=0.7, label='Max Velocity')
-            ax2b.set_xlabel('Time (s)')
-            ax2b.set_ylabel('Velocity (m/s)')
-            ax2b.set_title('Velocity vs Time (linear)')
-            ax2b.set_xlim(t0, t1)
-            ax2b.set_ylim(-0.5, self.MAX_SPEED_MPH * self.MPH_TO_MPS)
+        # Row 1: Nonlinear minimum-jerk (exact distance per segment)
+        plot_pair(axes[0,0], axes[0,1], seg_linear_bump, 'Distance vs Time — Nonlinear min-jerk (exact distance)', 'Velocity vs Time — Nonlinear min-jerk (exact distance)')
+        # Row 2: Local minimum-jerk (trip-wide, lower tol)
+        plot_pair(axes[1,0], axes[1,1], seg_lmj_trip, 'Distance vs Time — Local minimum-jerk (trip-wide, low tol)', 'Velocity vs Time — Local minimum-jerk (trip-wide, low tol)')
 
         if save:
             fn = self.dirs['segments'] / f"{label_prefix.lower()}segment_{i+1:03d}.png"
@@ -641,7 +1146,7 @@ class TrainTrajectoryInterpolator:
 
     def plot_full_trip_overview_with_bands(self, trip_df, interps, title, filename, tcol='t_rel', station_distances_ft=None):
         if not interps: return None
-        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(16, 10), constrained_layout=True)
+        fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(16, 14), constrained_layout=True)
         fig.set_constrained_layout_pads(w_pad=0.08, h_pad=0.10, wspace=0.12, hspace=0.15)
         fig.suptitle(title, fontweight='bold')
 
@@ -661,27 +1166,21 @@ class TrainTrajectoryInterpolator:
         ax1.set_title('Distance vs Time (lens bands; reverse allowed; overlap → darker)')
         ax1.legend(loc='upper left')
 
-        # Velocity vs time — plot magnitude (no negative)
+        # Velocity vs time — per-segment feasible bands and likely curve (robust, simpler)
         for p in interps:
             if 'signed_velocity_ms' in p:
                 mag = np.abs(p['signed_velocity_ms'])
-                p_min_ms = p_max_ms = p_like_ms = mag
+                p_like_ms = mag
+                p_min_s_ms = mag
+                p_max_s_ms = mag
             else:
-                p_min_ms = p['min_speed'] * self.MPH_TO_MPS
-                p_max_ms = p['max_speed'] * self.MPH_TO_MPS
+                p_min_s_arr = p.get('min_speed_smooth', p['min_speed'])
+                p_max_s_arr = p.get('max_speed_smooth', p['max_speed'])
                 p_like_ms = p['likely_speed'] * self.MPH_TO_MPS
-            p_min_s_arr = p['min_speed']
-            p_max_s_arr = p['max_speed']
-            if 'min_speed_smooth' in p:
-                p_min_s_arr = p['min_speed_smooth']
-            if 'max_speed_smooth' in p:
-                p_max_s_arr = p['max_speed_smooth']
-            p_min_s_ms = p_min_s_arr * self.MPH_TO_MPS
-            p_max_s_ms = p_max_s_arr * self.MPH_TO_MPS
-            ax2.fill_between(p['time'], p_min_s_ms, p_max_s_ms,
-                             alpha=0.22, color='gray', rasterized=True)
-            ax2.plot(p['time'], p_like_ms, '-', lw=1.1, alpha=0.80,
-                     color='black', rasterized=True)
+                p_min_s_ms = p_min_s_arr * self.MPH_TO_MPS
+                p_max_s_ms = p_max_s_arr * self.MPH_TO_MPS
+            ax2.fill_between(p['time'], p_min_s_ms, p_max_s_ms, alpha=0.18, color='gray', rasterized=True)
+            ax2.plot(p['time'], p_like_ms, '-', lw=1.1, alpha=0.85, color='black', rasterized=True)
         ax2.scatter(trip_df[tcol], trip_df['speed'], s=10, alpha=0.65,
                     label='GPS', rasterized=True)
         ax2.axhline(self.MAX_SPEED_MPH * self.MPH_TO_MPS, ls='--', lw=1, alpha=0.6, label='Max Velocity')
@@ -690,34 +1189,86 @@ class TrainTrajectoryInterpolator:
         ax2.set_title('Velocity vs Time (feasible bands)')
         ax2.legend(loc='upper right')
 
-        # Overlay station markers as vertical lines using the likely curve to map distance→time
+        # Overlay a single red dot on the likely curves per station (distance–time, velocity–time, velocity–distance)
         try:
             stations_ft = station_distances_ft or []
             if stations_ft:
-                # Build global time/likely arrays (feet)
-                all_t = []
-                all_like_ft = []
+                # Build global arrays to map station distance → nearest sample
+                all_t, all_xft, all_vms = [], [], []
                 for p in interps:
                     all_t.extend([float(x) for x in p['time']])
-                    all_like_ft.extend([float(x) for x in p['likely_position']])
+                    all_xft.extend([float(x) for x in p['likely_position']])
+                    if 'signed_velocity_ms' in p:
+                        all_vms.extend([abs(float(x)) for x in p['signed_velocity_ms']])
+                    else:
+                        all_vms.extend([float(x) * self.MPH_TO_MPS for x in p['likely_speed']])
                 import numpy as _np
-                t_arr = _np.asarray(all_t)
-                x_arr = _np.asarray(all_like_ft)
-                if len(t_arr) and len(x_arr) and _np.all(_np.isfinite(t_arr)) and _np.all(_np.isfinite(x_arr)):
+                if len(all_t) and len(all_xft) and len(all_vms) and (len(all_t) == len(all_xft) == len(all_vms)):
+                    t_arr = _np.asarray(all_t)
+                    x_ft = _np.asarray(all_xft)
+                    v_ms = _np.asarray(all_vms)
+                    first1 = True
+                    first2 = True
+                    first3 = True
                     for dft in stations_ft:
-                        # nearest time index for this distance
-                        idx = int(_np.argmin(_np.abs(x_arr - float(dft))))
+                        try:
+                            dft = float(dft)
+                        except Exception:
+                            continue
+                        idx = int(_np.argmin(_np.abs(x_ft - dft)))
                         tt = float(t_arr[idx])
-                        ax1.axvline(tt, color='tab:orange', linestyle=':', alpha=0.25, linewidth=1.0)
-                        ax2.axvline(tt, color='tab:orange', linestyle=':', alpha=0.20, linewidth=0.9)
+                        yy = float(x_ft[idx]) * 0.3048
+                        vv = float(v_ms[idx])
+                        # Distance vs Time (ax1)
+                        ax1.scatter([tt], [yy], s=32, color='crimson', edgecolors='white', linewidths=0.6,
+                                    zorder=6, label=('Station' if first1 else None))
+                        first1 = False
+                        # Velocity vs Time (ax2)
+                        ax2.scatter([tt], [vv], s=28, color='crimson', edgecolors='white', linewidths=0.6,
+                                    zorder=6, label=('Station' if first2 else None))
+                        first2 = False
+                        # Velocity vs Distance (ax3)
+                        ax3.scatter([yy], [vv], s=28, color='crimson', edgecolors='white', linewidths=0.6,
+                                    zorder=6, label=('Station' if first3 else None))
+                        first3 = False
         except Exception:
             pass
+
+        # --- Third panel: Velocity vs Distance (likely) ---
+        import numpy as _np
+        like_d_m, like_v_ms = [], []
+        for p in interps:
+            d_m = _np.asarray(p['likely_position'], dtype=float) * 0.3048
+            if 'signed_velocity_ms' in p:
+                v_ms = _np.abs(_np.asarray(p['signed_velocity_ms'], dtype=float))
+            else:
+                v_ms = _np.asarray(p['likely_speed'], dtype=float) * self.MPH_TO_MPS
+            if len(d_m) and len(v_ms) and len(d_m) == len(v_ms):
+                like_d_m.append(d_m)
+                like_v_ms.append(v_ms)
+        if like_d_m:
+            like_d_m = _np.concatenate(like_d_m)
+            like_v_ms = _np.concatenate(like_v_ms)
+            # Sort by distance for a clean line
+            idx = _np.argsort(like_d_m)
+            ax3.plot(like_d_m[idx], like_v_ms[idx], '-', lw=1.2, color='black', alpha=0.9, label='Likely')
+        # Scatter raw points (speed vs distance)
+        try:
+            ax3.scatter(trip_df['dist_from_start']*0.3048, trip_df['speed'], s=8, alpha=0.35, color='tab:gray', label='GPS')
+        except Exception:
+            pass
+        # Station vertical lines removed; use red dots on all panels instead
+        ax3.set_xlabel('Distance (m)')
+        ax3.set_ylabel('Velocity (m/s)')
+        ax3.set_title('Velocity vs Distance (likely)')
+        ax3.legend(loc='upper right')
 
         out = self.dirs['overview'] / filename
         safe_savefig(fig, out)
         plt.close(fig)
         return out
 
+    # (Removed global minimum-jerk plot per new plan)
     def plot_full_trip_overview_linear(self, trip_df, interps, title, filename, tcol='t_rel'):
         if not interps: return None
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(16, 10), constrained_layout=True)
@@ -849,8 +1400,8 @@ class TrainTrajectoryInterpolator:
             return (None, None)
         if vals.dtype == object:
             lo = vals.astype(str).str.lower()
-            inbound  = vals[lo.str.contains(r'\b(in|ib|inbound)\b', regex=True, na=False)]
-            outbound = vals[lo.str.contains(r'\b(out|ob|outbound)\b', regex=True, na=False)]
+            inbound  = vals[lo.str.contains(r'\b(?:in|ib|inbound)\b', regex=True, na=False)]
+            outbound = vals[lo.str.contains(r'\b(?:out|ob|outbound)\b', regex=True, na=False)]
             in_val  = inbound.iloc[0]  if len(inbound)  else (vals.iloc[0] if len(vals) else None)
             out_val = outbound.iloc[0] if len(outbound) else (vals.iloc[1] if len(vals) > 1 else None)
             return (in_val, out_val)
@@ -903,14 +1454,57 @@ class TrainTrajectoryInterpolator:
                 seg_reports.append(self.generate_segment_report(i, trip, p, tcol='t_rel'))
                 if generate_plots and (segments_to_plot is None or i < segments_to_plot):
                     self.plot_segment_detail(i, trip, p, tcol='t_rel', save=True, label_prefix=f"{lp} ")
+        # Keep a copy for the linear+bump overview
+        interps_linear_bump = list(interps)
         if generate_plots:
-            self.plot_full_trip_overview_with_bands(
-                trip, interps,
-                title=f"{lp} Full Trip Overview — nonlinear interpolation",
-                filename=f"{lp.lower()}_full_trip_overview.png",
-                tcol='t_rel'
-            )
+            # Determine stations for this direction (if available)
+            stations = []
+            try:
+                key = 'inbound' if str(lp).lower().startswith('in') else 'outbound'
+                stations = self.stations.get(key, [])
+            except Exception:
+                stations = []
+            # Lens (feasible bands) overview
+            interps_lens = []
+            for j in range(len(trip)-1):
+                q = self.calculate_nonlinear_lens_segment(
+                    trip.iloc[j]['t_rel'], trip.iloc[j+1]['t_rel'],
+                    trip.iloc[j]['dist_from_start'], trip.iloc[j+1]['dist_from_start'],
+                    trip.iloc[j]['speed_fps'], trip.iloc[j+1]['speed_fps'], num_points=120)
+                if q:
+                    interps_lens.append(q)
+            if interps_lens:
+                pass
+            # Nonlinear model minimum jerk (exact distance per segment) overview
+            if interps_linear_bump:
+                self.plot_full_trip_overview_with_bands(
+                    trip, interps_linear_bump,
+                    title=f"{lp} Full Trip Overview — Nonlinear model minimum jerk (exact distance per segment)",
+                    filename=f"{lp.lower()}_full_trip_overview_minjerk_exact.png",
+                    tcol='t_rel', station_distances_ft=stations
+                )
+            # Local minimum-jerk (distance tolerant) as default for this trip (2% tol)
+            lmj = self.calculate_local_minjerk_trip(trip, tcol='t_rel', station_distances_ft=stations, distance_tol_frac=0.02)
+            if lmj:
+                tg, x_m, v_ms = lmj
+                interps_lmj = self._build_interps_from_global_profile(trip, tg, x_m, v_ms, tcol='t_rel', points_per_segment=120)
+                self.plot_full_trip_overview_with_bands(
+                    trip, interps_lmj,
+                    title=f"{lp} Full Trip Overview — local minimum-jerk (2% dist tol)",
+                    filename=f"{lp.lower()}_full_trip_overview.png",
+                    tcol='t_rel', station_distances_ft=stations
+                )
+                interps = interps_lmj
+            else:
+                # Fallback to current segment interps
+                self.plot_full_trip_overview_with_bands(
+                    trip, interps,
+                    title=f"{lp} Full Trip Overview — fallback",
+                    filename=f"{lp.lower()}_full_trip_overview.png",
+                    tcol='t_rel', station_distances_ft=stations
+                )
         if generate_plots:
+            # Keep linear as a comparison plot
             interps_alt = []
             for j in range(len(trip)-1):
                 alt = self.calculate_pure_linear_segment(
@@ -919,12 +1513,7 @@ class TrainTrajectoryInterpolator:
                     trip.iloc[j]['speed_fps'], trip.iloc[j+1]['speed_fps'], num_points=120)
                 if alt:
                     interps_alt.append(alt)
-            self.plot_full_trip_overview_linear(
-                trip, interps_alt,
-                title=f"{lp} Full Trip Overview — linear interpolation",
-                filename=f"{lp.lower()}_full_trip_overview_linear.png",
-                tcol='t_rel'
-            )
+            # Skip pure linear overview per request
         self.create_summary_report(trip, interps, seg_reports, label=label)
         self.export_all_data(trip, interps, label=label)
         return trip, interps, seg_reports
@@ -959,13 +1548,46 @@ class TrainTrajectoryInterpolator:
             stations = self.stations.get(key, [])
         except Exception:
             stations = []
-        self.plot_full_trip_overview_with_bands(
-            data, interps,
-            title=f"{label_prefix} Full Trip Overview (Trip {trip_id}) — lens w/ reverse",
-            filename=f"{label_prefix.lower()}_full_trip_overview.png",
-            tcol='t_rel',
-            station_distances_ft=stations
-        )
+        # Lens overview (feasible bands per segment)
+        interps_lens = []
+        for j in range(len(data)-1):
+            q = self.calculate_nonlinear_lens_segment(
+                data.iloc[j]['t_rel'], data.iloc[j+1]['t_rel'],
+                data.iloc[j]['dist_from_start'], data.iloc[j+1]['dist_from_start'],
+                data.iloc[j]['speed_fps'], data.iloc[j+1]['speed_fps'], num_points=120)
+            if q:
+                interps_lens.append(q)
+        if interps_lens:
+            pass  # Skip lens overview per request
+        # Nonlinear model minimum jerk (exact distance per segment) overview
+        if interps:
+            self.plot_full_trip_overview_with_bands(
+                data, interps,
+                title=f"{label_prefix} Full Trip Overview (Trip {trip_id}) — Nonlinear model minimum jerk (exact distance per segment)",
+                filename=f"{label_prefix.lower()}_full_trip_overview_minjerk_exact.png",
+                tcol='t_rel', station_distances_ft=stations
+            )
+        # Replace per-segment model with local minimum-jerk trip model
+        lmj = self.calculate_local_minjerk_trip(data, tcol='t_rel', station_distances_ft=stations, distance_tol_frac=0.02)
+        if lmj:
+            tg, x_m, v_ms = lmj
+            interps_lmj = self._build_interps_from_global_profile(data, tg, x_m, v_ms, tcol='t_rel', points_per_segment=120)
+            self.plot_full_trip_overview_with_bands(
+                data, interps_lmj,
+                title=f"{label_prefix} Full Trip Overview (Trip {trip_id}) — local minimum-jerk (2% dist tol)",
+                filename=f"{label_prefix.lower()}_full_trip_overview.png",
+                tcol='t_rel', station_distances_ft=stations
+            )
+            # overwrite interps for reports/exports
+            interps = interps_lmj
+        else:
+            # fallback to current interps if optimizer fails
+            self.plot_full_trip_overview_with_bands(
+                data, interps,
+                title=f"{label_prefix} Full Trip Overview (Trip {trip_id}) — fallback",
+                filename=f"{label_prefix.lower()}_full_trip_overview.png",
+                tcol='t_rel', station_distances_ft=stations
+            )
         interps_alt = []
         for i in range(len(data)-1):
             alt = self.calculate_pure_linear_segment(
@@ -974,12 +1596,7 @@ class TrainTrajectoryInterpolator:
                 data.iloc[i]['speed_fps'], data.iloc[i+1]['speed_fps'], num_points=120)
             if alt:
                 interps_alt.append(alt)
-        self.plot_full_trip_overview_linear(
-            data, interps_alt,
-            title=f"{label_prefix} Full Trip Overview (linear velocity)",
-            filename=f"{label_prefix.lower()}_full_trip_overview_linear.png",
-            tcol='t_rel'
-        )
+        # Skip pure linear overview per request
         self.create_summary_report(data, interps, seg_reports, label=label)
         self.export_all_data(data, interps, label=label)
         return data, interps, seg_reports
@@ -1019,7 +1636,8 @@ if __name__ == "__main__":
 
     ti = TrainTrajectoryInterpolator(
         csv_file=args.csv,
-        output_dir='trajectory_analysis_output/Results'
+        output_dir='trajectory_analysis_output/Results',
+        enable_global_minjerk=False
     )
 
     if args.all_trips:

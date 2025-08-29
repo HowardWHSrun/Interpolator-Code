@@ -1,0 +1,16 @@
+GTFS Smart Analysis Summary
+==============================
+
+File: SFMTA K Line Acceleration Data Outbound 2025-08-18-124246.csv
+Duration: 1399.8 seconds (23.3 minutes)
+Estimated Distance: 21391 feet (4.05 miles)
+
+Phase Breakdown:
+  Stopped: 58 segments, 430.2s total
+  Accelerating: 0 segments, 0.0s total
+  Cruising: 132 segments, 713.0s total
+  Braking: 0 segments, 0.0s total
+
+Baseline Comparison:
+  Baseline max distance: 38476 feet
+  GTFS/Baseline ratio: 0.56

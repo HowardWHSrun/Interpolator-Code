@@ -1,0 +1,10 @@
+GTFS vs Aggregated Overview Comparison
+========================================
+
+n_points: 246660
+time_range_min: (np.float64(0.0), np.float64(33.84518333333333))
+rmse_ft: 662268.6136952528
+mae_ft: 497235.28570091666
+bias_ft: 497235.28570091666
+baseline_range_ft: (np.float64(-141.27148029623726), np.float64(36697.851949804586))
+gtfs_range_ft: (np.float64(0.0), np.float64(1547921.3878523102))
